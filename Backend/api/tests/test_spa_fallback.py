@@ -93,7 +93,11 @@ class TestTheShellCarriesThisEnvironmentsConfig:
     @override_settings(SSO_ENABLED=True, SSO_CLIENT_ID='client-abc', SSO_TENANT_ID='tenant-xyz')
     def test_the_configured_registration_reaches_the_browser(self, client, built_frontend):
         config = self._config_from(client.get('/login').content.decode())
-        assert config == {'ssoClientId': 'client-abc', 'ssoTenantId': 'tenant-xyz'}
+        # Subset, not equality: this asserts what single sign-on needs, and the shell carries
+        # other settings too (heartbeatSeconds). Pinning the whole dict made adding one an
+        # unrelated test failure.
+        assert config['ssoClientId'] == 'client-abc'
+        assert config['ssoTenantId'] == 'tenant-xyz'
 
     @override_settings(SSO_ENABLED=False, SSO_CLIENT_ID='client-abc', SSO_TENANT_ID='tenant-xyz')
     def test_switching_sso_off_blanks_it_rather_than_omitting_it(self, client, built_frontend):
@@ -102,7 +106,8 @@ class TestTheShellCarriesThisEnvironmentsConfig:
         only by accident - this keeps the off state explicit.
         """
         config = self._config_from(client.get('/login').content.decode())
-        assert config == {'ssoClientId': '', 'ssoTenantId': ''}
+        assert config['ssoClientId'] == ''
+        assert config['ssoTenantId'] == ''
 
     @override_settings(SSO_ENABLED=True, SSO_CLIENT_ID='a</script><script>alert(1)</script>',
                        SSO_TENANT_ID='t')
@@ -115,6 +120,16 @@ class TestTheShellCarriesThisEnvironmentsConfig:
         assert '</script><script>alert(1)' not in body
         # Still round-trips to the exact value, escaping and all.
         assert self._config_from(body)['ssoClientId'] == 'a</script><script>alert(1)</script>'
+
+    @override_settings(SSO_ENABLED=False, EXAM_HEARTBEAT_INTERVAL_SECONDS=15)
+    def test_the_heartbeat_interval_is_carried_even_with_sso_off(self, client, built_frontend):
+        """It is not an SSO setting and must not be blanked with them: the exam screen reads it
+        to decide how often to report that a candidate is still there, and a missing value there
+        would silently fall back to the client's own copy - the drift this channel exists to
+        prevent.
+        """
+        config = self._config_from(client.get('/login').content.decode())
+        assert config['heartbeatSeconds'] == 15
 
     @override_settings(SSO_ENABLED=True, SSO_CLIENT_ID='c', SSO_TENANT_ID='t')
     def test_it_goes_in_the_head_when_there_is_one(self, client, tmp_path):

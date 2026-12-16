@@ -41,6 +41,24 @@ def _get_invitation(token):
         return None
 
 
+def _cancelled_batch_error(invitation):
+    """A 403 when this invitation's batch has been deactivated, or None to carry on.
+
+    403 rather than 400: the link is valid and the candidate is who they say they are - what
+    has changed is that the organisation called the drive off. A 400 "invalid or expired link"
+    would send them to the recruitment team convinced their invitation was broken.
+
+    Called from EVERY token-scoped entry point rather than folded into _get_invitation, so the
+    refusal can carry its own message instead of being flattened into "no such link". The
+    attempt-authenticated half of the exam is covered separately, in
+    authentication.CandidateAttemptAuthentication - between them nothing reaches a view.
+    """
+    if exam_session.batch_is_cancelled(invitation.batch):
+        return Response({'detail': exam_session.CANCELLED_BATCH_MESSAGE},
+                         status=status.HTTP_403_FORBIDDEN)
+    return None
+
+
 def _open_invitation_or_error(token):
     """The identical 3-check preamble both identity-capture views need (valid, unexpired
     invitation whose assessment window has opened). Returns (invitation, None) on success or
@@ -52,6 +70,10 @@ def _open_invitation_or_error(token):
     if invitation is None or invitation.link_expired_at < timezone.now():
         return None, Response({'detail': 'This assessment link is invalid or has expired.'},
                                status=status.HTTP_400_BAD_REQUEST)
+
+    cancelled = _cancelled_batch_error(invitation)
+    if cancelled is not None:
+        return None, cancelled
 
     if exam_session.link_not_yet_open(invitation):
         opens_at = exam_session.invitation_opens_at(invitation).isoformat()
@@ -143,6 +165,14 @@ class ExamTokenLandingView(APIView):
             invitation.link_clicked_at = timezone.now()
             invitation.save(update_fields=['link_clicked_at'])
 
+        # Reported like the other landing outcomes (a `reason`, not a `detail`), so the exam
+        # portal's own screen can say what happened rather than falling through to a generic
+        # error. Checked before the window, because a cancelled drive is cancelled whether or
+        # not its dates have come round.
+        if exam_session.batch_is_cancelled(invitation.batch):
+            return Response({'reason': 'cancelled',
+                             'detail': exam_session.CANCELLED_BATCH_MESSAGE})
+
         if invitation.link_expired_at < timezone.now():
             opens_at = exam_session.invitation_opens_at(invitation)
             return Response({
@@ -215,6 +245,10 @@ class ExamVerifyEmailView(APIView):
         if invitation is None or invitation.link_expired_at < timezone.now():
             return Response({'detail': 'This assessment link is invalid or has expired.'},
                              status=status.HTTP_400_BAD_REQUEST)
+
+        cancelled = _cancelled_batch_error(invitation)
+        if cancelled is not None:
+            return cancelled
 
         if invitation.candidate.email.strip().lower() != email:
             return Response(
@@ -533,6 +567,10 @@ class ExamSebConfigView(APIView):
             return Response({'detail': 'This assessment link is invalid or has expired.'},
                              status=status.HTTP_400_BAD_REQUEST)
 
+        cancelled = _cancelled_batch_error(invitation)
+        if cancelled is not None:
+            return cancelled
+
         response = HttpResponse(seb.build_config(invitation), content_type='application/octet-stream')
         # A fixed, generic filename rather than anything derived from the candidate/batch - the
         # file's contents are what matters, and there's no benefit to personalizing a name that
@@ -561,6 +599,10 @@ class ExamSebConfigZipView(APIView):
         if invitation is None or invitation.link_expired_at < timezone.now():
             return Response({'detail': 'This assessment link is invalid or has expired.'},
                              status=status.HTTP_400_BAD_REQUEST)
+
+        cancelled = _cancelled_batch_error(invitation)
+        if cancelled is not None:
+            return cancelled
 
         response = HttpResponse(seb.build_config_zip(invitation), content_type='application/zip')
         response['Content-Disposition'] = 'attachment; filename="accelieval-assessment.zip"'
@@ -591,6 +633,36 @@ class ExamBeginView(APIView):
         # services.seb.record_seb_usage for why calling this from two places is safe.
         seb.record_seb_usage(attempt, request, attempt.invitation)
         return Response(exam_session.build_session_state(attempt))
+
+
+class ExamHeartbeatView(APIView):
+    """POST /api/exam/heartbeat/ - "I am still here", and nothing else.
+
+    WHY THIS EXISTS. terminate_stale_attempts ends an attempt that has gone silent, and silence
+    is measured by ExamAttempt.last_activity_at, which CandidateAttemptAuthentication stamps on
+    any authenticated request. Until this endpoint, nothing in the exam screen called the server
+    on a timer EXCEPT the recording chunk upload - so liveness rode on the single heaviest
+    request the system makes, a multi-megabyte video POST. Anything that interrupted recording
+    (storage unreachable, CORS misconfigured on the storage account, a camera glitch, a slow
+    network) therefore ended the exams of candidates who were sitting there working.
+
+    That is backwards: the cheapest possible request should be the one that proves someone is
+    present. This is that request. It carries no body, touches no other table, and exists purely
+    so the authentication layer above it can write one timestamp.
+
+    Deliberately NOT merged into /exam/session/: that returns the whole session state and is
+    called on mount, not on a timer. A liveness signal has to be something safe to send every
+    few seconds forever.
+    """
+    authentication_classes = [CandidateAttemptAuthentication]
+    permission_classes = [IsAuthenticated]
+
+    def post(self, request):
+        # The stamp has already happened in CandidateAttemptAuthentication by the time this runs
+        # (see HEARTBEAT_RESOLUTION there). Returning the status lets the client notice an
+        # attempt that was closed out from under it - by the sweep, by the deadline, or by a
+        # proctoring termination in another tab - without polling anything heavier.
+        return Response({'status': request.user.status})
 
 
 class ExamSessionView(APIView):

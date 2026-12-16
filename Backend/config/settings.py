@@ -343,6 +343,20 @@ AZURE_DOCINTEL_KEY = os.environ.get('AZURE_DOCINTEL_KEY', '')
 # local engine - which is the expensive outcome this whole change exists to avoid.
 AZURE_DOCINTEL_TIMEOUT_SECONDS = float(os.environ.get('AZURE_DOCINTEL_TIMEOUT_SECONDS', '10'))
 
+# How often the exam screen tells the server it is still there (views.exam.ExamHeartbeatView).
+#
+# Defined HERE rather than in the frontend, and handed to the browser with the page by
+# config/spa.py, because it is one of three numbers that have to agree and the other two are
+# backend constants: authentication.HEARTBEAT_RESOLUTION (10s) must be below it so every ping
+# writes, and terminate_stale_attempts.DEFAULT_THRESHOLD_SECONDS (90s) must be several times it
+# so a candidate survives losing a few. A copy of this number living in the JavaScript could
+# drift from the pair it has to agree with, which is precisely the bug this whole change fixes:
+# the backend was written for a "~10s" cadence that was really 30s, and nothing could notice.
+#
+# Cheap at scale: one tiny authenticated request per candidate per interval, and one UPDATE of a
+# single column. Fifty candidates is around three writes a second.
+EXAM_HEARTBEAT_INTERVAL_SECONDS = int(os.environ.get('EXAM_HEARTBEAT_INTERVAL_SECONDS', '15'))
+
 # The link put in the new-user credentials email specifically. Deliberately a separate setting
 # from FRONTEND_ORIGIN above, not reused: FRONTEND_ORIGIN tracks wherever *this* backend's own
 # frontend is (localhost in dev), but staff only ever log in against the one real deployment -

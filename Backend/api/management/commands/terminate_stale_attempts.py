@@ -6,9 +6,14 @@ mid-exam (see ExamAttemptPage's cameraAcquired/fullscreenReady re-gates), so tre
 proof of abandonment would wrongly terminate a candidate who did nothing wrong. The only signal
 that actually distinguishes "closed and gone" from "reloaded and coming right back" is silence
 over time: ExamAttempt.last_activity_at is stamped by CandidateAttemptAuthentication on every
-authenticated request, and the ~10s recording-chunk upload alone means that stamp normally never
-goes stale for more than a few seconds while the candidate's browser is genuinely still running.
-This command watches for it going stale anyway.
+authenticated request, and the exam screen pings views.exam.ExamHeartbeatView every 15 seconds
+for no other purpose than to keep that stamp fresh while the browser is running. This command
+watches for it going stale anyway.
+
+The heartbeat is deliberately a request of its own. Liveness used to ride on the recording chunk
+upload, the heaviest request the system makes, so a storage outage or a misconfigured CORS rule
+would end the exams of candidates who were sitting there working. A liveness signal must not
+depend on anything else working.
 
 Deliberately excludes an attempt that has simply run past its own exam_duration_minutes -
 finalize_expired_attempts already owns that case (scored as a normal 'submitted' outcome, not a
@@ -33,14 +38,18 @@ from datetime import timedelta
 from django.core.management.base import BaseCommand
 from django.utils import timezone
 
-from api.models import ExamAttempt
+from api.models import Batch, ExamAttempt
 from api.services import exam_session
 
-# Generous relative to the ~10s recording-chunk cadence that normally keeps last_activity_at
-# fresh - covers a slow network, a brief tab-switch-triggered pause in recording, or an ordinary
-# page refresh (which takes a few seconds, not a minute) without mistaking any of those for a
-# genuine close.
-DEFAULT_THRESHOLD_SECONDS = 60
+# Six times the client's heartbeat interval (15s - see views.exam.ExamHeartbeatView and
+# authentication.HEARTBEAT_RESOLUTION, which document the three-number chain this belongs to).
+# Five consecutive pings can be lost before a candidate is touched, which covers a slow network,
+# a tab-switch pause, an ordinary page refresh, and a server busy with a batch start.
+#
+# It was 60s against a cadence this file described as "~10s" and which was really 30s - the
+# recording chunk upload, the only periodic request there was. One missed chunk ended a live
+# exam. The heartbeat exists so that liveness no longer depends on recording working at all.
+DEFAULT_THRESHOLD_SECONDS = 90
 
 
 class Command(BaseCommand):
@@ -67,6 +76,12 @@ class Command(BaseCommand):
                 started_at__isnull=False,
                 last_activity_at__lt=cutoff,
             )
+            # A deactivated batch's attempts go quiet because the app stopped answering them -
+            # authentication refuses once the batch is cancelled (see
+            # CandidateAttemptAuthentication). Terminating them here would record a FAIL, and a
+            # proctoring reason, against candidates whose only mistake was being in a drive
+            # somebody called off. They are left in progress instead.
+            .exclude(invitation__batch__status=Batch.Status.CANCELLED)
             .select_related('invitation__batch', 'candidate')
         )
 

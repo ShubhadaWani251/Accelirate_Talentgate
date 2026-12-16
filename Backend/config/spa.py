@@ -64,6 +64,10 @@ def _runtime_config_tag():
     config = {
         'ssoClientId': settings.SSO_CLIENT_ID if enabled else '',
         'ssoTenantId': settings.SSO_TENANT_ID if enabled else '',
+        # Not per-environment like the two above, but served the same way for a different
+        # reason: it has to agree with two backend constants it cannot see (see the setting's
+        # own comment), so the backend owns the number and the browser is told it.
+        'heartbeatSeconds': settings.EXAM_HEARTBEAT_INTERVAL_SECONDS,
     }
     # Escaped so that a value can never close the tag it sits in. "</" cannot occur outside a
     # string in JSON, and "<\/" is the same string to a JavaScript parser, so this is safe to

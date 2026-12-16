@@ -12,7 +12,7 @@ from django.db import transaction
 from django.utils import timezone
 
 from api.models import (
-    AttemptSectionScore, Candidate, ExamAnswer, ExamAttempt, Invitation,
+    AttemptSectionScore, Batch, Candidate, ExamAnswer, ExamAttempt, Invitation,
 )
 from api.services.question_selection import (
     batch_sections, select_questions_for_attempt,
@@ -38,6 +38,31 @@ def invitation_opens_at(invitation):
     can never disagree about which value is the real one.
     """
     return invitation.link_valid_from or invitation.batch.link_valid_from
+
+
+# Shown to a candidate whose drive was called off. Deliberately says the assessment was
+# cancelled rather than that their link is invalid: the link is perfectly good and they did
+# nothing wrong, so "invalid or expired" would send them to the recruitment team convinced the
+# system had lost their invitation.
+CANCELLED_BATCH_MESSAGE = (
+    'This assessment has been cancelled. Please contact the recruitment team if you were '
+    'expecting to sit it.'
+)
+
+
+def batch_is_cancelled(batch):
+    """Whether this batch has been deactivated, and so must not let anybody sit its exam.
+
+    Deactivating a batch used to stop only the sending of NEW invites (see
+    views.batches.BatchDeactivateView) - every link already in a candidate's inbox went on
+    working, so a cancelled drive could still be sat and scored. This is the single predicate
+    that closes that, and both enforcement points read it: the token-scoped exam views, and
+    CandidateAttemptAuthentication for everything after identity capture.
+
+    Takes the batch rather than the invitation or attempt so that both callers can pass what
+    they already have in hand without a second query.
+    """
+    return batch.status == Batch.Status.CANCELLED
 
 
 def link_not_yet_open(invitation, now=None):

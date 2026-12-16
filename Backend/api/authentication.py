@@ -58,11 +58,27 @@ class CustomJWTAuthentication(JWTAuthentication):
         return user
 
 
-# How stale last_activity_at may get before the next authenticated request rewrites it. Must stay
-# comfortably below terminate_stale_attempts' DEFAULT_THRESHOLD_SECONDS (60) - that command reads
-# this column to decide an attempt has gone silent, so writing less often than it checks would end
-# live candidates' exams. 20s is a third of it.
-HEARTBEAT_RESOLUTION = timedelta(seconds=20)
+# How stale last_activity_at may get before the next authenticated request rewrites it.
+#
+# THIS IS ONE OF THREE NUMBERS THAT HAVE TO AGREE, and they did not. The chain is:
+#
+#   EXAM_HEARTBEAT_INTERVAL_SECONDS  15s   the client pings this often (views.ExamHeartbeatView)
+#   HEARTBEAT_RESOLUTION             10s   below the ping, so EVERY ping writes the stamp
+#   DEFAULT_THRESHOLD_SECONDS        90s   the sweep ends an attempt silent for this long
+#
+# The rule is that the threshold must survive SEVERAL consecutive missed pings, not one. At 15s
+# and 90s it survives five. That margin is the whole point: a candidate on a flaky connection,
+# or a server busy with a batch start, must not be thrown out of an exam they are sitting.
+#
+# It was previously 20s against a 60s threshold, which looks like the same three-to-one ratio -
+# except nothing pinged on a timer at all. The only periodic request was the recording chunk
+# upload at 30 SECOND intervals (useSessionRecorder's CHUNK_MS), while the comments here and in
+# terminate_stale_attempts both described it as "~10s". One missed chunk upload was therefore
+# enough to end a live exam, and under load that is exactly what happened.
+#
+# api/tests/test_exam_heartbeat.py asserts these three stay in the right order, so the next
+# person to tune one cannot silently break the chain again.
+HEARTBEAT_RESOLUTION = timedelta(seconds=10)
 
 
 class CandidateAttemptAuthentication(JWTAuthentication):
@@ -94,6 +110,23 @@ class CandidateAttemptAuthentication(JWTAuthentication):
             ).get(attempt_id=attempt_id)
         except ExamAttempt.DoesNotExist:
             raise AuthenticationFailed('Attempt not found', code='attempt_not_found')
+
+        # The batch being deactivated mid-exam stops the attempt here, before any view runs -
+        # which covers begin, session, answers, violations, recordings, the heartbeat and
+        # submit in one place, rather than each of them remembering to ask.
+        #
+        # Checked BEFORE the status check below on purpose: a candidate whose drive was called
+        # off should be told that, not handed a termination message about a violation they
+        # never committed.
+        #
+        # Note what this deliberately does NOT do: it does not terminate the attempt.
+        # finalize_attempt(outcome='terminated') records a FAIL against the candidate, and a
+        # cancelled drive is the organisation's decision, not the candidate's fault. The
+        # attempt is left in progress and simply stops being reachable;
+        # terminate_stale_attempts skips cancelled batches for the same reason.
+        if exam_session.batch_is_cancelled(attempt.invitation.batch):
+            raise AuthenticationFailed({'detail': exam_session.CANCELLED_BATCH_MESSAGE},
+                                       code='batch_cancelled')
 
         if attempt.status != ExamAttempt.Status.IN_PROGRESS:
             # Carries WHY, not just "no longer active". This 401 is what a terminated candidate's

@@ -12,6 +12,8 @@ import useVisionProctoringGuard from '../../features/exam/proctoring/useVisionPr
 import useVoiceActivityGuard from '../../features/exam/proctoring/useVoiceActivityGuard';
 import useFaceIdentityGuard from '../../features/exam/proctoring/useFaceIdentityGuard';
 import useSessionRecorder from '../../features/exam/webcam/useSessionRecorder';
+import { flushQueue } from '../../features/exam/webcam/recordingQueue';
+import useExamHeartbeat from '../../features/exam/useExamHeartbeat';
 import useCameraStream from '../../features/exam/webcam/useCameraStream';
 import { checkCameraNotBlocked } from '../../features/exam/webcam/frameCheck';
 import {
@@ -166,6 +168,11 @@ export default function ExamAttemptPage() {
       setResult({ result: 'pending', total_correct: 0, total_answered: 0, sections: [] });
     } finally {
       setSubmitting(false);
+      // Push whatever footage is still queued, now that the exam is over. Not awaited before the
+      // result screen renders: the submission is already safe, and a candidate must never be held
+      // on a finished exam waiting for video. Bounded internally, and the only place the server
+      // upload path is permitted - see recordingQueue.flushQueue.
+      flushQueue().catch(() => {});
     }
   }, []);
 
@@ -347,6 +354,9 @@ export default function ExamAttemptPage() {
   useFullscreenGuard(examActive, onViolation, fullscreenGuardGen);
   useExamLockdown(examActive, onViolation, windowGuardGen);
   useSessionRecorder(mediaStreamRef.current, examActive);
+  // Same `examActive` gate as the recorder, but no stream dependency: liveness has to
+  // keep being reported even when there is no camera to record from.
+  useExamHeartbeat(examActive);
 
   // A second display appearing mid-exam is treated the same way as leaving the window: it earns
   // a warning from the shared budget. It rides on the existing violation pipeline rather than

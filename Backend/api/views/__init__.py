@@ -62,6 +62,7 @@ from .exam import (
     ExamSebConfigView,
     ExamSebConfigZipView,
     ExamBeginView,
+    ExamHeartbeatView,
     ExamSessionView,
     ExamAnswerView,
     ExamRecordingChunkView,

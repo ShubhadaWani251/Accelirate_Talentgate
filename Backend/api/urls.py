@@ -108,6 +108,9 @@ urlpatterns = [
          name='exam-seb-config-zip'),
     path('exam/begin/', views.ExamBeginView.as_view(), name='exam-begin'),
     path('exam/session/', views.ExamSessionView.as_view(), name='exam-session'),
+    # Liveness only, on a timer - see ExamHeartbeatView for why it is its own endpoint
+    # and not folded into exam/session/ above.
+    path('exam/heartbeat/', views.ExamHeartbeatView.as_view(), name='exam-heartbeat'),
     path('exam/answers/<int:question_id>/', views.ExamAnswerView.as_view(), name='exam-answer'),
     # Issued before the chunks themselves, so the browser can send video straight to storage
     # instead of through a gunicorn thread - see ExamRecordingUploadUrlView.
