@@ -168,6 +168,20 @@ _LABELLED_DOB_YMD_RE = re.compile(
 # that the extracted last4+DOB match THIS SPECIFIC candidate's own stored records.
 _AADHAAR_CARD_MARKERS = ('aadhaar', 'aadhar', 'uidai', 'unique identification', 'government of india')
 
+# Matched against text with ALL whitespace stripped, because OCR routinely loses the spaces
+# BETWEEN words and a plain substring check then fails on a card it actually read correctly.
+# This is not hypothetical: real production OCR text recorded in _extract_dob's docstring reads
+# 'issued:01/04/2012' and 'DOB:13/10/2003' - no space after either colon - and a clean 300dpi
+# render of the standard card layout came back as 'Governmentof India' and 'Uniqueldentification'.
+# The first of those matches nothing here unless the spaces are stripped from BOTH sides, so a
+# capture carrying a perfectly good Verhoeff-valid number was failing the gate in front of it.
+# Stripping rather than collapsing to single spaces also absorbs the opposite error, OCR inserting
+# a space inside a word ('Aadh aar'). It is strictly more lenient than the old check, which is
+# safe here for the reason the comment above gives: the checksum and the match against this
+# candidate's own stored records are what actually guard against a false match, not this.
+_WHITESPACE_RE = re.compile(r'\s+')
+_SQUASHED_CARD_MARKERS = tuple(_WHITESPACE_RE.sub('', m) for m in _AADHAAR_CARD_MARKERS)
+
 
 def verhoeff_is_valid(digits):
     """True if `digits` (a string of decimal digits) passes the Verhoeff checksum.
@@ -603,9 +617,14 @@ def _looks_like_aadhaar_card(text):
     English-only. Required alongside a Verhoeff-valid number on the OCR path (see try_ocr_inline/
     run_ocr_fallback) so some other document that happens to carry a passing 12-digit number isn't
     mistaken for an Aadhaar card.
+
+    The comparison ignores whitespace entirely, on both sides - see _SQUASHED_CARD_MARKERS for
+    why. Note this runs as a HARD gate at the top of verdict_from_ocr_text: a card that fails it
+    never reaches number extraction at all, so a false negative here silently discards an
+    otherwise perfect read and sends the candidate to manual review.
     """
-    lowered = text.lower()
-    return any(marker in lowered for marker in _AADHAAR_CARD_MARKERS)
+    squashed = _WHITESPACE_RE.sub('', text.lower())
+    return any(marker in squashed for marker in _SQUASHED_CARD_MARKERS)
 
 
 def _extract_dob(text):
