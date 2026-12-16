@@ -144,6 +144,13 @@ stages:
             # the existing code does not satisfy are switched off in Frontend/eslint.config.js
             # with the reasoning, rather than the whole run being made advisory here.
 
+          # Between lint and build on purpose: a broken test should stop the artifact being
+          # made, not be discovered after it has been built and published. `vitest run` is the
+          # non-watch form - the watching default would hang the agent forever.
+          - script: npm test
+            workingDirectory: Frontend
+            displayName: Frontend tests
+
           - script: npm run build
             workingDirectory: Frontend
             displayName: Build frontend

@@ -1,5 +1,5 @@
 import { useEffect, useRef } from 'react';
-import { uploadRecordingChunk } from '../../../api/examApi';
+import { enqueueChunk } from './recordingQueue';
 
 // 30s, not the 10s this used to be. Nothing watches the feed live - the recording exists to be
 // reviewed after the fact - so uploading six times a minute per candidate bought nothing and cost
@@ -44,20 +44,11 @@ export default function useSessionRecorder(stream, active) {
       audioBitsPerSecond: AUDIO_BITS_PER_SECOND,
     });
     recorder.ondataavailable = (event) => {
-      if (event.data && event.data.size > 0) {
-        uploadRecordingChunk(event.data).catch((err) => {
-          // Still best-effort - a dropped chunk must not interrupt the candidate's exam, which
-          // is why this does not surface anything to them. But it is no longer silent: this used
-          // to swallow every failure, so a recording could arrive with gaps - or be missing
-          // almost entirely - and nothing anywhere would say so. A 413 here specifically means
-          // the chunk exceeded DATA_UPLOAD_MAX_MEMORY_SIZE, which is the failure the chunk
-          // length above is chosen to stay clear of.
-          console.warn(
-            '[proctoring] recording chunk upload failed',
-            { bytes: event.data.size, status: err?.response?.status },
-          );
-        });
-      }
+      // Handed to the queue, which owns retrying and ordering - see recordingQueue.js. This used
+      // to upload directly and swallow the failure in a .catch, so a chunk that did not land was
+      // gone: the recording arrived with a silent gap, or nearly empty, and nothing said so.
+      // Nothing is awaited here either way; MediaRecorder must never wait on the network.
+      if (event.data && event.data.size > 0) enqueueChunk(event.data);
     };
     recorder.start(CHUNK_MS);
     recorderRef.current = recorder;

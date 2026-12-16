@@ -71,13 +71,33 @@ let uploadTarget = null;        // { url, expiresAt } for the current short-live
 let uploadTargetPromise = null; // in-flight request for one, so N chunks don't fetch N URLs
 let directFailures = 0;
 
-// After this many consecutive failures, stop trying direct upload for the rest of the session.
-// Without it, an account with no CORS rule costs every single chunk a doomed round-trip before
-// the fallback even starts - slower than never having tried.
+// After this many consecutive failures, stop asking for a SAS for a while. Without a pause, an
+// account with no CORS rule costs every single chunk a doomed round-trip.
+//
+// A PAUSE, not the permanent give-up this used to be. Giving up for the session meant one bad
+// minute at the start of an exam condemned the whole sitting to the server path, and a storage
+// account fixed mid-exam would never be noticed. The queue retries on its own backoff anyway
+// (features/exam/webcam/recordingQueue.js), so all this has to do is avoid a pointless request
+// each time.
 const DIRECT_UPLOAD_GIVE_UP_AFTER = 2;
+const DIRECT_UPLOAD_RETRY_AFTER_MS = 60000;
+let directPausedUntil = 0;
 
 function directUploadUnavailable() {
-  return directFailures >= DIRECT_UPLOAD_GIVE_UP_AFTER;
+  if (directFailures < DIRECT_UPLOAD_GIVE_UP_AFTER) return false;
+  if (Date.now() >= directPausedUntil) {
+    // Pause served - let the next chunk find out whether storage is reachable again.
+    directFailures = 0;
+    return false;
+  }
+  return true;
+}
+
+function noteDirectFailure() {
+  directFailures += 1;
+  if (directFailures >= DIRECT_UPLOAD_GIVE_UP_AFTER) {
+    directPausedUntil = Date.now() + DIRECT_UPLOAD_RETRY_AFTER_MS;
+  }
 }
 
 async function currentUploadTarget() {
@@ -100,7 +120,25 @@ async function currentUploadTarget() {
   return uploadTargetPromise;
 }
 
-export const uploadRecordingChunk = async (chunkBlob) => {
+// Liveness, and deliberately nothing else - see features/exam/useExamHeartbeat.js. Kept next to
+// the chunk upload below as a reminder of what it replaced: that upload used to be the only
+// thing keeping an attempt alive, which made every exam hostage to recording working.
+export const sendHeartbeat = () => examAxiosClient.post('/exam/heartbeat/').then((r) => r.data);
+
+/**
+ * Sends one chunk. Resolves TRUE if it landed, FALSE if it did not - and never throws.
+ *
+ * A boolean rather than a response or an exception because the caller is a retry queue
+ * (features/exam/webcam/recordingQueue.js), and "did this land" is the only question it has. It
+ * used to throw or resolve a response, and the recorder's lone `.catch` turned every failure
+ * into a console warning and a silently discarded chunk.
+ *
+ * `allowServerFallback` is OFF during the exam, on purpose. Pushing video through Django is what
+ * put ~2.7MB/s of recording across six request slots and starved the exam itself; a chunk that
+ * cannot go straight to storage waits in the queue instead. It is turned ON only by the flush
+ * after submit, when the exam is over and the server has nothing left to starve.
+ */
+export const uploadRecordingChunk = async (chunkBlob, { allowServerFallback = false } = {}) => {
   const target = await currentUploadTarget();
   if (target) {
     try {
@@ -111,20 +149,26 @@ export const uploadRecordingChunk = async (chunkBlob) => {
         method: 'PUT',
         body: chunkBlob,
       });
-      if (res.ok) { directFailures = 0; return res; }
+      if (res.ok) { directFailures = 0; return true; }
       // A 403 is usually the token having expired early; drop it so the next chunk re-mints one
       // rather than replaying a dead token.
       if (res.status === 403) uploadTarget = null;
-      directFailures += 1;
+      noteDirectFailure();
     } catch {
       // Thrown rather than returned means the browser blocked it outright - CORS not configured
       // on the storage account is exactly this shape.
-      directFailures += 1;
+      noteDirectFailure();
     }
   }
-  return examAxiosClient.post('/exam/recording/chunk/', chunkBlob, {
-    headers: { 'Content-Type': 'application/octet-stream' },
-  });
+  if (!allowServerFallback) return false;
+  try {
+    await examAxiosClient.post('/exam/recording/chunk/', chunkBlob, {
+      headers: { 'Content-Type': 'application/octet-stream' },
+    });
+    return true;
+  } catch {
+    return false;
+  }
 };
 
 // Reports a proctoring trigger. The SERVER decides whether it's a warning or a termination -
