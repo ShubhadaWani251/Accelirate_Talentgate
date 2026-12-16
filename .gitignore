@@ -35,3 +35,9 @@ backups/
 # database passwords for every Accelirate Labs project, not just this one, so committing it would
 # put a dozen unrelated credentials in this repo's history permanently.
 Accelirate Labs-Project list*.csv
+
+# Internal documentation, deliberately not in the codebase. These are HR-facing
+# deliverables that belong wherever HR can actually find them, and .docx files are
+# binaries - every revision would be stored whole and bloat the repo permanently.
+/AcceliEval_User_Guide*.docx
+/HR_USER_GUIDE.md
