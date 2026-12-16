@@ -310,6 +310,39 @@ AADHAAR_UIDAI_PUBLIC_KEY_PATH = os.environ.get('AADHAAR_UIDAI_PUBLIC_KEY_PATH', 
 # singleton (~52MB), shared by that process's threads, not one engine per concurrent call.
 AADHAAR_OCR_MAX_CONCURRENT = int(os.environ.get('AADHAAR_OCR_MAX_CONCURRENT', '50'))
 
+# Azure AI Document Intelligence, used for Aadhaar OCR in place of the in-process engine when
+# configured. See aadhaar._DOCINTEL_MODEL for why prebuilt-read and not prebuilt-idDocument.
+#
+# WHY IT IS WORTH OFFLOADING. RapidOCR runs inside the gunicorn worker, so every card read
+# competes for the same CPU as the exam itself - and the moment that bites is a batch start,
+# when fifty candidates verify their identity at once on a plan with a handful of request
+# slots. A hosted call holds a worker only for the network round trip; the inference happens
+# somewhere else entirely.
+#
+# BOTH BLANK IS THE NORMAL STATE and keeps the local engine, so nothing changes for a
+# deployment that is not given a resource. No default endpoint is hardcoded (unlike the SSO
+# ids): this names a resource inside somebody's subscription, not a public identifier.
+#
+# The KEY must only ever arrive from the environment - an App Service setting - and must never
+# be committed. Microsoft Entra / managed identity would be the better posture (no key to leak
+# or rotate at all) and is a small follow-up: it needs the `azure-identity` package, the
+# Cognitive Services User role on the resource, and an Authorization: Bearer header in place of
+# the key below. It is deliberately NOT guessed at here - the key form is the one documented on
+# the pages this was written against, and shipping an unverified auth path would fail at the
+# only moment it matters.
+AZURE_DOCINTEL_ENDPOINT = os.environ.get('AZURE_DOCINTEL_ENDPOINT', '').rstrip('/')
+AZURE_DOCINTEL_KEY = os.environ.get('AZURE_DOCINTEL_KEY', '')
+# Bounded tightly on purpose. This call sits inside the identity-capture request, so a slow or
+# unreachable service must cost one worker a few seconds and then fall back to the local engine,
+# never hold the request until gunicorn's own 120s timeout.
+#
+# 10s against a measured 1.2s is deliberately loose rather than nearly-exact. The budget covers
+# the submit AND every poll after it (see aadhaar._docintel_text), and the thing it has to
+# survive is the service being slow, which is precisely when the measured figure stops applying.
+# Cutting it to 2s would convert every ordinary slow spell into a fallback to the CPU-bound
+# local engine - which is the expensive outcome this whole change exists to avoid.
+AZURE_DOCINTEL_TIMEOUT_SECONDS = float(os.environ.get('AZURE_DOCINTEL_TIMEOUT_SECONDS', '10'))
+
 # The link put in the new-user credentials email specifically. Deliberately a separate setting
 # from FRONTEND_ORIGIN above, not reused: FRONTEND_ORIGIN tracks wherever *this* backend's own
 # frontend is (localhost in dev), but staff only ever log in against the one real deployment -

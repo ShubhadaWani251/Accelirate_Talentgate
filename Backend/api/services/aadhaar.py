@@ -54,11 +54,13 @@ exactly as it is. find_hash_conflicts below only exists from mid-exam onward (on
 been decoded), so it is structurally a POST-HOC signal for a TA to review, never a gate.
 """
 
+import base64
 import hashlib
 import hmac
 import logging
 import re
 import threading
+import time
 import xml.etree.ElementTree as ET
 from datetime import date
 
@@ -522,11 +524,146 @@ def run_ocr_fallback(attempt):
 _OCR_MAX_IMAGE_SIDE = 1600
 
 
-def _ocr_text(image_bytes):
-    """Runs `image_bytes` through RapidOCR and joins every detected text line into one string.
-    Shared by both try_ocr_inline and run_ocr_fallback - each already has the relevant bytes in
-    hand by the time it calls this, so this function itself does no I/O of its own.
+# Document Intelligence v4.0 GA. Pinned rather than floating: the response shape below is this
+# version's, and a silently newer one that renamed a field would read every card as blank rather
+# than failing loudly.
+_DOCINTEL_API_VERSION = '2024-11-30'
+
+# prebuilt-read, NOT prebuilt-idDocument, even though the latter is trained on identity documents
+# and lists the Aadhaar card by name. Measured against our own resource on the same card, three
+# runs each: read averaged 1.19s and idDocument 2.82s, for text differing by two characters and
+# an identical verdict out of verdict_from_ocr_text. idDocument's extra is that it returns
+# pre-parsed fields - but it reported DocumentNumber at 0.642 confidence, against which
+# verhoeff_is_valid is a decisive arithmetic check rather than a probability. Those fields would
+# be WEAKER evidence than what this module already computes, at 6.7x the price ($10 against
+# $1.50 per 1,000) and more than twice the latency, inside a request a candidate is waiting on.
+_DOCINTEL_MODEL = 'prebuilt-read'
+
+# Document Intelligence has no synchronous mode: :analyze answers 202 with an Operation-Location
+# to poll. 0.3s rather than something smaller because the analysis itself completed inside a
+# single 0.4s interval in every measured run, so a tighter loop buys nothing and just spends
+# round trips on a service that has not finished yet; and rather than something larger because
+# every wasted interval comes straight off AZURE_DOCINTEL_TIMEOUT_SECONDS.
+_DOCINTEL_POLL_INTERVAL_SECONDS = 0.3
+
+
+def _docintel_configured():
+    return bool(settings.AZURE_DOCINTEL_ENDPOINT and settings.AZURE_DOCINTEL_KEY)
+
+
+def _docintel_text(image_bytes):
+    """OCR via Azure AI Document Intelligence. The text, or None if the call could not complete.
+
+    None rather than '' is load-bearing: '' is a real answer meaning "this image has no text on
+    it", and the caller must be able to tell that apart from "the service did not answer", which
+    falls back to the local engine. Returning '' for a network failure would mark a perfectly
+    readable card unreadable.
+
+    Never raises. Every caller of _ocr_text is already inside a try, but a function whose whole
+    purpose is to be the degradable path should not lean on somebody else's except block.
+
+    Submit and every poll share ONE deadline rather than each getting its own timeout. Per-call
+    timeouts would let a merely-slow service run up an unbounded total across however many polls
+    it takes, which is the exact shape of failure this budget exists to prevent.
     """
+    deadline = time.monotonic() + settings.AZURE_DOCINTEL_TIMEOUT_SECONDS
+    key_header = {'Ocp-Apim-Subscription-Key': settings.AZURE_DOCINTEL_KEY}
+    url = (f'{settings.AZURE_DOCINTEL_ENDPOINT}/documentintelligence/documentModels/'
+           f'{_DOCINTEL_MODEL}:analyze?api-version={_DOCINTEL_API_VERSION}')
+    try:
+        response = requests.post(
+            url,
+            json={'base64Source': base64.b64encode(image_bytes).decode('ascii')},
+            headers={**key_header, 'Content-Type': 'application/json'},
+            timeout=max(0.1, deadline - time.monotonic()),
+        )
+    except requests.RequestException:
+        logger.warning('Document Intelligence unreachable; falling back to the local engine',
+                       exc_info=True)
+        return None
+    if response.status_code != 202:
+        # Logged WITHOUT the body, which echoes nothing useful here and could carry the request
+        # back - and that request is a base64 copy of somebody's Aadhaar card. The status is what
+        # separates a bad key (401) from a wrong endpoint (404) from throttling (429), which is
+        # the whole of what anyone needs from this line.
+        logger.warning('Document Intelligence :analyze returned %s; falling back to the local '
+                       'engine', response.status_code)
+        return None
+    operation_url = response.headers.get('Operation-Location')
+    if not operation_url:
+        logger.warning('Document Intelligence accepted the document but gave no '
+                       'Operation-Location; falling back to the local engine')
+        return None
+    return _docintel_poll(operation_url, key_header, deadline)
+
+
+def _docintel_poll(operation_url, key_header, deadline):
+    """Poll an accepted analysis to completion. The text, or None. Never raises."""
+    while True:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            logger.warning('Document Intelligence did not finish within %ss; falling back to the '
+                           'local engine', settings.AZURE_DOCINTEL_TIMEOUT_SECONDS)
+            return None
+        time.sleep(min(_DOCINTEL_POLL_INTERVAL_SECONDS, remaining))
+        try:
+            poll = requests.get(operation_url, headers=key_header,
+                                timeout=max(0.1, deadline - time.monotonic()))
+        except requests.RequestException:
+            logger.warning('Document Intelligence poll failed; falling back to the local engine',
+                           exc_info=True)
+            return None
+        if poll.status_code != 200:
+            logger.warning('Document Intelligence poll returned %s; falling back to the local '
+                           'engine', poll.status_code)
+            return None
+        try:
+            payload = poll.json()
+            status = payload['status']
+        except (ValueError, KeyError, TypeError):
+            logger.warning('Document Intelligence poll returned an unexpected shape; falling back')
+            return None
+        if status == 'succeeded':
+            # An ABSENT content field is a failure, not ''. A succeeded analysis of a blank image
+            # returns content: '', so a missing key means the response shape changed - and ''
+            # would quietly claim we read the card and found nothing on it.
+            content = (payload.get('analyzeResult') or {}).get('content')
+            if content is None:
+                logger.warning('Document Intelligence succeeded but returned no content; '
+                               'falling back to the local engine')
+                return None
+            return content
+        if status == 'failed':
+            logger.warning('Document Intelligence reported the analysis failed; falling back to '
+                           'the local engine')
+            return None
+        # notStarted or running: round again, until the shared deadline says otherwise.
+
+
+def _ocr_text(image_bytes):
+    """Text read off the card: Azure Document Intelligence when configured, RapidOCR otherwise.
+
+    Shared by both try_ocr_inline and run_ocr_fallback - each already has the relevant bytes in
+    hand by the time it calls this.
+
+    The local engine stays as the fallback rather than being replaced. A hosted service that is
+    throttling, unreachable or misconfigured must degrade to slower local reads, not to turning
+    every candidate away: an identity gate that fails closed on an outage stops the exam.
+
+    Worth being explicit about why a network round trip beats local CPU here, since it looks
+    backwards: _local_ocr_text is CPU-bound, so it holds a gunicorn worker AND the GIL for its
+    whole run, which is what starves the exam when a batch starts together. Waiting on Document
+    Intelligence releases the GIL, so the other thread in that worker keeps serving.
+    """
+    if _docintel_configured():
+        text = _docintel_text(image_bytes)
+        if text is not None:
+            return text
+    return _local_ocr_text(image_bytes)
+
+
+def _local_ocr_text(image_bytes):
+    """Runs `image_bytes` through RapidOCR and joins every detected text line into one string."""
     array = np.frombuffer(image_bytes, dtype=np.uint8)
     image = cv2.imdecode(array, cv2.IMREAD_COLOR)
     if image is None:
