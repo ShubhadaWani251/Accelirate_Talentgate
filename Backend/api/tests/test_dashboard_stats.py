@@ -366,3 +366,79 @@ class TestResultsSummaryAgreesWithThePassedCard:
         stats = build_dashboard_summary(admin_user)['stats']
 
         assert stats['total_pass'] == 1
+
+
+class TestFinishedTheTestCountsEveryWayAnExamCanEnd:
+    """The card asks whether a candidate SAT the exam and is done - not how it turned out.
+
+    It counted submissions alone, so a terminated candidate appeared nowhere on it despite
+    having plainly finished. finalize_attempt marks every termination FAIL outright, so these
+    are also exactly the candidates the Results Summary beside the card counts as failures: the
+    two panels disagreed about the same people.
+    """
+
+    def test_a_terminated_attempt_counts_as_finished(
+        self, admin_user, make_batch, make_candidate, make_invitation,
+    ):
+        candidate = make_candidate(make_batch(admin_user), admin_user)
+        ExamAttempt.objects.create(
+            candidate=candidate, invitation=make_invitation(candidate, admin_user),
+            status=ExamAttempt.Status.TERMINATED, terminated_at=timezone.now(),
+        )
+
+        assert build_dashboard_summary(admin_user)['stats']['completed'] == 1
+
+    def test_submitted_and_terminated_are_counted_together(
+        self, admin_user, make_batch, make_candidate, make_invitation,
+    ):
+        batch = make_batch(admin_user)
+        submitted = make_candidate(batch, admin_user)
+        ExamAttempt.objects.create(
+            candidate=submitted, invitation=make_invitation(submitted, admin_user),
+            status=ExamAttempt.Status.SUBMITTED, submitted_at=timezone.now(),
+        )
+        terminated = make_candidate(batch, admin_user)
+        ExamAttempt.objects.create(
+            candidate=terminated, invitation=make_invitation(terminated, admin_user),
+            status=ExamAttempt.Status.TERMINATED, terminated_at=timezone.now(),
+        )
+        still_going = make_candidate(batch, admin_user)
+        ExamAttempt.objects.create(
+            candidate=still_going, invitation=make_invitation(still_going, admin_user),
+            status=ExamAttempt.Status.IN_PROGRESS,
+        )
+
+        stats = build_dashboard_summary(admin_user)['stats']
+
+        assert stats['completed'] == 2
+        assert stats['total_candidates'] == 3
+
+    def test_a_terminated_attempt_is_dated_by_terminated_at(
+        self, admin_user, make_batch, make_candidate, make_invitation,
+    ):
+        """A termination never writes submitted_at - only terminated_at. Reading submitted_at
+        alone left these candidates undated, so they silently vanished from "+N this week"
+        even once they were counted in the total.
+        """
+        candidate = make_candidate(make_batch(admin_user), admin_user)
+        ExamAttempt.objects.create(
+            candidate=candidate, invitation=make_invitation(candidate, admin_user),
+            status=ExamAttempt.Status.TERMINATED, terminated_at=timezone.now(),
+        )
+
+        assert build_dashboard_summary(admin_user)['stats']['completed_this_week'] == 1
+
+    def test_an_old_termination_is_not_counted_as_this_week(
+        self, admin_user, make_batch, make_candidate, make_invitation,
+    ):
+        candidate = make_candidate(make_batch(admin_user), admin_user)
+        ExamAttempt.objects.create(
+            candidate=candidate, invitation=make_invitation(candidate, admin_user),
+            status=ExamAttempt.Status.TERMINATED,
+            terminated_at=timezone.now() - timedelta(days=30),
+        )
+
+        stats = build_dashboard_summary(admin_user)['stats']
+
+        assert stats['completed'] == 1
+        assert stats['completed_this_week'] == 0

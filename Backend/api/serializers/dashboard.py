@@ -2,6 +2,7 @@ from collections import defaultdict
 from datetime import timedelta
 
 from django.db.models import Case, Count, IntegerField, OuterRef, Q, Subquery, Value, When
+from django.db.models.functions import Coalesce
 from django.utils import timezone
 
 from api.models import Batch, Candidate, ExamAttempt, Question, QuestionBankSection, User
@@ -39,12 +40,19 @@ def _build_stats(batches_qs, candidates_qs):
         ExamAttempt.objects.filter(candidate=OuterRef('pk'))
         .order_by('-attempt_id').values('status')[:1]
     )
-    # When that same latest attempt finished, which is the only timestamp tied to a candidate's
-    # progress - Candidate.result itself records no date, so "when did this become a pass" can
-    # only be answered by when the attempt it came from was submitted.
-    latest_submitted_at = Subquery(
+    # When that same latest attempt ENDED, which is the only timestamp tied to a candidate's
+    # progress - Candidate.result itself records no date, so "when did this become a result" can
+    # only be answered by when the attempt it came from finished.
+    #
+    # Coalesced across both endings because only one of them is ever written: finalize_attempt
+    # sets submitted_at on a submission and terminated_at on a termination, never both. Reading
+    # submitted_at alone dated a terminated candidate as null, which silently dropped every one
+    # of them out of the "this week" figures.
+    latest_finished_at = Subquery(
         ExamAttempt.objects.filter(candidate=OuterRef('pk'))
-        .order_by('-attempt_id').values('submitted_at')[:1]
+        .order_by('-attempt_id')
+        .annotate(finished_at=Coalesce('submitted_at', 'terminated_at'))
+        .values('finished_at')[:1]
     )
     # Each *_this_week figure counts what ARRIVED in the last seven days, which for a running
     # total is exactly how much higher the number is than it was a week ago. No previous-period
@@ -59,12 +67,22 @@ def _build_stats(batches_qs, candidates_qs):
     # Folded into the two aggregates that already run rather than added as fresh queries: this
     # costs the dashboard no extra round trips.
     week_ago = timezone.now() - timedelta(days=7)
+    # Every way an attempt can be OVER. "Finished the Test" asks whether a candidate sat it and
+    # is done, not how it turned out - so a terminated attempt belongs here exactly as much as a
+    # submitted one. It used to count submissions alone, which left terminated candidates
+    # showing nowhere: not in this card, though they had plainly finished.
+    #
+    # There is no third status to add for a failure. finalize_attempt grades a submission and
+    # marks every termination FAIL outright, so a failed candidate already arrives here as one
+    # of these two - Fail is a RESULT (the Results Summary beside this card), never a status.
+    finished_statuses = (ExamAttempt.Status.SUBMITTED, ExamAttempt.Status.TERMINATED)
+
     candidate_stats = candidates_qs.annotate(
         latest_attempt_status=latest_attempt_status,
-        latest_submitted_at=latest_submitted_at,
+        latest_finished_at=latest_finished_at,
     ).aggregate(
         total_candidates=Count('candidate_id'),
-        completed=Count('candidate_id', filter=Q(latest_attempt_status=ExamAttempt.Status.SUBMITTED)),
+        completed=Count('candidate_id', filter=Q(latest_attempt_status__in=finished_statuses)),
         total_pass=Count('candidate_id', filter=Q(result=Candidate.Result.PASS)),
         # Fail and Borderline exist only to feed the Results Summary panel, which used to sum
         # each batch row's own pass/fail/borderline instead. Those row counts are per batch
@@ -75,10 +93,10 @@ def _build_stats(batches_qs, candidates_qs):
         total_borderline=Count('candidate_id', filter=Q(result=Candidate.Result.BORDERLINE)),
         total_candidates_this_week=Count('candidate_id', filter=Q(created_at__gte=week_ago)),
         completed_this_week=Count('candidate_id', filter=Q(
-            latest_attempt_status=ExamAttempt.Status.SUBMITTED,
-            latest_submitted_at__gte=week_ago)),
+            latest_attempt_status__in=finished_statuses,
+            latest_finished_at__gte=week_ago)),
         total_pass_this_week=Count('candidate_id', filter=Q(
-            result=Candidate.Result.PASS, latest_submitted_at__gte=week_ago)),
+            result=Candidate.Result.PASS, latest_finished_at__gte=week_ago)),
     )
     batch_stats = batches_qs.aggregate(
         active_batches=Count('batch_id', filter=Q(status=Batch.Status.IN_PROGRESS)),
